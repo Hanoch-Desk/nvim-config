@@ -1,0 +1,30 @@
+-- ============================================================================
+-- LazyVim extras —— 【已迁移】实际启用的 extras 现在写在 lua/config/lazy.lua 的 spec 里
+--
+-- 为什么搬走：
+--   LazyVim 在 lua/lazyvim/config/init.lua:217-247 检查 import 顺序，要求
+--     1. lazyvim.plugins 第一
+--     2. lazyvim.plugins.extras.* 在其后
+--     3. 自己的 plugins 最后
+--   如果 extras 通过本文件（由 import = "plugins" 带进来）声明，
+--   spec.modules 会变成
+--     lazyvim.plugins, ..., plugins, extras.*
+--   extras 落在 plugins 之后，每次启动都弹
+--     "The order of your `lazy.nvim` imports is incorrect"
+--   把 extras 直接列在 config/lazy.lua 的 spec 里、排在 import = "plugins" 之前，
+--   顺序就正确了。
+--
+-- 本文件保留为空表，避免 "plugins" 模块因目录为空而报找不到。
+-- 要加新 extra：改 lua/config/lazy.lua 的 spec 段，不要改这里。
+--
+-- 旧配置插件 → LazyVim 对应方案（历史记录）：
+--   nvim-telescope/telescope.nvim  → extras/editor/telescope
+--   nvim-neo-tree/neo-tree.nvim    → extras/editor/neo-tree
+--   hrsh7th/nvim-cmp + LuaSnip     → extras/coding/nvim-cmp + coding/luasnip
+--   lewis6991/gitsigns.nvim        → LazyVim 核心已内置
+--   nvim-lualine/lualine.nvim      → LazyVim 核心已内置
+--   folke/tokyonight.nvim          → LazyVim 默认主题
+--   windwp/nvim-autopairs          → LazyVim 用 mini.pairs，功能等价，不重复装
+--   numToStr/Comment.nvim          → LazyVim 用 ts-comments，功能等价，不重复装
+-- ============================================================================
+return {}
