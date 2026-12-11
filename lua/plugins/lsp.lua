@@ -83,10 +83,9 @@ return {
       -- Bash：/usr/bin/bash-language-server
       opts.servers.bashls = { mason = false }
 
-      -- JSON / YAML / Dockerfile / Markdown
+      -- JSON / YAML / Markdown
       opts.servers.jsonls = { mason = false }
       opts.servers.yamlls = { mason = false }
-      opts.servers.dockerls = { mason = false }
       opts.servers.marksman = { mason = false }
 
       return opts

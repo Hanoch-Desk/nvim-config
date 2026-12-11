@@ -47,15 +47,25 @@ map("n", "<leader>yp", function()
 end, { desc = "复制绝对路径" })
 
 -- ---------- 打开使用手册 ----------
--- 18 个用户里大多数不熟 LazyVim 键位，把手册挂到一个键上，省得去翻文件系统。
+-- 不熟 LazyVim 键位时按一下就能翻手册，省得去文件系统里找。
 -- <leader>u 是 LazyVim 的 ui 分组，uH 在该分组里没被占用（已实测验证）。
+-- 两个位置都试：个人 clone 时手册在仓库根；系统级安装时在 /usr/local/share/doc。
 map("n", "<leader>uH", function()
-  local doc = "/usr/local/share/doc/nvim-system/USAGE.md"
-  if vim.uv.fs_stat(doc) then
-    vim.cmd.edit(vim.fn.fnameescape(doc))
-  else
-    vim.notify("找不到 " .. doc, vim.log.levels.WARN)
+  local config_dir = vim.fn.fnamemodify(
+    vim.fn.resolve(debug.getinfo(1, "S").source:sub(2)),
+    ":h:h:h"
+  )
+  local candidates = {
+    config_dir .. "/USAGE.md",
+    "/usr/local/share/doc/nvim-system/USAGE.md",
+  }
+  for _, doc in ipairs(candidates) do
+    if vim.uv.fs_stat(doc) then
+      vim.cmd.edit(vim.fn.fnameescape(doc))
+      return
+    end
   end
+  vim.notify("找不到使用手册（试过：" .. table.concat(candidates, "、") .. "）", vim.log.levels.WARN)
 end, { desc = "使用手册" })
 
 -- ============================================================================

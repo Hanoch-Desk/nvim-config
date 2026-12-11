@@ -1,19 +1,19 @@
--- LazyVim 引导 + 插件库解析
--- ---------------------------------------------------------------------------
--- 同一份配置，自动适配两种机器，不用改任何东西：
---   A) 系统级（本机现状）：/etc/xdg/nvim 作为配置，/usr/local/share/nvim/lazy
---      作为全系统共享的只读插件库，插件由管理员装一次、所有人复用。
---   B) 个人级（把本仓库 clone 到 ~/.config/nvim 的机器）：
---      共享库不存在或是个不可写的空目录 → 自动退回 stdpath("data")/lazy
---      （~/.local/share/nvim/lazy），插件按用户自己装，lazy 的自动安装也放开。
--- 判断顺序：共享库里已有 lazy.nvim → 复用；否则共享库可写 → 就地装；
--- 否则 → 回退个人目录。详见下方三级判断的注释。
--- ---------------------------------------------------------------------------
-local SHARED_ROOT = "/usr/local/share/nvim/lazy"      -- A 形态：插件（root 所有）
-local SYSTEM_SITE = "/usr/local/share/nvim/site"      -- A 形态：treesitter parser / queries
+-- ============================================================================
+-- LazyVim 引导（系统级配置 + 每用户插件）
+--
+-- 布局：
+--   配置   /etc/xdg/nvim 或 ~/.config/nvim   root 所有、只读（个人 clone 时归自己）
+--   插件   stdpath("data")/lazy              每个用户自己的，可写、可 :Lazy update
+--   parser stdpath("data")/site              treesitter 编译产物
+--
+-- 为什么不用"全系统共享只读插件库"：
+--   共享库要求 root 预装、普通用户无写权限。一旦安装中断（库里只剩 lazy.nvim），
+--   所有用户的配置会整体加载失败（No specs found for module "lazyvim.plugins"），
+--   而且只读导致它永远不会自愈。改成每用户插件后，首启自动装、坏了自己 restore 就能修。
+-- ============================================================================
 
 -- 本配置文件所在目录（= 配置根目录）。不能直接用 stdpath("config")：
--- 那对普通用户是 ~/.config/nvim —— 一个可能根本不存在、更不是本配置的目录。
+-- 那对普通用户是 ~/.config/nvim —— 可能根本不存在，更不是这份配置。
 -- 本文件路径是 <CONFIG_DIR>/lua/config/lazy.lua，所以往上退三级。
 local CONFIG_DIR = vim.fn.fnamemodify(
   vim.fn.resolve(debug.getinfo(1, "S").source:sub(2)),
@@ -21,102 +21,74 @@ local CONFIG_DIR = vim.fn.fnamemodify(
 )
 
 local uv = vim.uv or vim.loop
+local DATA = vim.fn.stdpath("data")
+local STATE = vim.fn.stdpath("state")
 
--- 目录存在且可读（fs_access 对不存在的路径返回 nil，用 == true 兜住）
-local function usable_dir(path)
-  local st = uv.fs_stat(path)
-  return st ~= nil and st.type == "directory" and uv.fs_access(path, "R") == true
+local function writable(path)
+  return uv.fs_access(path, "W") == true
 end
 
--- NVIM_PLUGIN_ROOT 可强制指定插件库位置（调试用；平时不用管）
-local forced_root = vim.env.NVIM_PLUGIN_ROOT
-local candidate = forced_root or SHARED_ROOT
-
--- 三级判断（按顺序，第一个成立的就用）：
---   1. 候选目录里已经有 lazy.nvim 本体
---        → 说明这是一套装好的插件库，直接复用。
---          只读也没关系（本机普通用户就是这种情况），这正是「全系统共享」的意义。
---   2. 候选目录可读且可写
---        → 空目录但能装，就地装进去。
---   3. 其余情况（目录不存在 / 只读且是空的 / 没有权限）
---        → 回退到个人目录 stdpath("data")/lazy，lazy 自己装插件。
---   第 3 条就是「不能写就回退」：既避免了普通用户看到一片报错，
---   也避免了把共享库当成个人库去写。
-local has_lazynvim = uv.fs_stat(candidate .. "/lazy.nvim") ~= nil
-local can_read = usable_dir(candidate)
-local can_write = can_read and uv.fs_access(candidate, "W") == true
-
-local PLUGIN_ROOT, writable, mode
-if has_lazynvim then
-  PLUGIN_ROOT, writable, mode = candidate, can_write, "shared"
-elseif can_write then
-  PLUGIN_ROOT, writable, mode = candidate, true, "shared-fresh"
-else
-  PLUGIN_ROOT = vim.fn.stdpath("data") .. "/lazy"
-  writable, mode = true, "personal"
+-- 插件库：永远在用户自己的数据目录里（可写、无需 root）。
+-- NVIM_PLUGIN_ROOT 可临时指定别的位置（调试用）。
+local PLUGIN_ROOT = vim.env.NVIM_PLUGIN_ROOT
+if not PLUGIN_ROOT or PLUGIN_ROOT == "" then
+  PLUGIN_ROOT = DATA .. "/lazy"
 end
-
--- 想让普通用户也用上共享库：把本机共享库路径给 NVIM_PLUGIN_ROOT 就行
+local SITE = DATA .. "/site"
 vim.g.lazy_plugin_root = PLUGIN_ROOT
-vim.g.lazy_plugin_mode = mode
 
--- 锁文件永远跟着配置文件走，这样两种形态下都是「配置仓库自带版本锁」
-local LOCKFILE = CONFIG_DIR .. "/lazy-lock.json"
-
--- ---------------------------------------------------------------------------
--- 共享 site 目录（treesitter parser / queries）：只有 A 形态且目录存在时才挂。
--- 默认已经在 rtp 上（$XDG_DATA_DIRS=/usr/local/share:/usr/share），
--- 这里显式补一次，防止个别用户改了 XDG_DATA_DIRS 后 parser 找不到。
--- ---------------------------------------------------------------------------
-local has_system_site = usable_dir(SYSTEM_SITE)
-if has_system_site then
-  vim.opt.rtp:append(SYSTEM_SITE)
+-- 锁文件：优先用配置目录里那份（仓库自带版本锁，所有机器一致）。
+-- 配置目录只读时（系统级安装的普通用户）退到 state 目录，首次从配置目录复制一份，
+-- 这样 :Lazy update 仍写得进去，也不会因为写失败弹错。
+local LOCK_SRC = CONFIG_DIR .. "/lazy-lock.json"
+local LOCKFILE = LOCK_SRC
+if not writable(CONFIG_DIR) then
+  vim.fn.mkdir(STATE, "p")
+  LOCKFILE = STATE .. "/lazy-lock.json"
+  if vim.fn.filereadable(LOCK_SRC) == 1 and vim.fn.filereadable(LOCKFILE) == 0 then
+    vim.fn.writefile(vim.fn.readfile(LOCK_SRC), LOCKFILE)
+  end
 end
 
+-- 镜像：GITHUB_MIRROR 不只是给引导用。设了它，本进程里所有 git 子进程
+-- （lazy 装/更新插件、lazygit 等）都会把 github.com 改写到镜像，
+-- 通过 GIT_CONFIG_* 环境变量实现，不写 ~/.gitconfig，退出即失效。
+-- 慢链路上临时用：GITHUB_MIRROR=https://ghfast.top nvim
+do
+  local mirror = vim.env.GITHUB_MIRROR
+  if mirror and mirror ~= "" and (vim.env.GIT_CONFIG_COUNT or "") == "" then
+    mirror = mirror:gsub("/+$", "")
+    vim.env.GIT_CONFIG_COUNT = "1"
+    vim.env.GIT_CONFIG_KEY_0 = "url." .. mirror .. "/https://github.com/.insteadOf"
+    vim.env.GIT_CONFIG_VALUE_0 = "https://github.com/"
+  end
+end
+
+-- ---- 引导 lazy.nvim 本体（缺了就装到用户自己的目录）----
 local lazypath = PLUGIN_ROOT .. "/lazy.nvim"
 
 if not uv.fs_stat(lazypath) then
-  if not writable then
-    -- 兜底：走到这里说明既没装好 lazy.nvim、又没有写权限（正常不会出现，
-    -- 因为三级判断里「不可写」一律回退个人目录）。留个明确报错，免得静默失败。
-    vim.api.nvim_echo({
-      { "插件目录不可写且 lazy.nvim 缺失：", "ErrorMsg" },
-      { PLUGIN_ROOT .. "\n", "WarningMsg" },
-      { "请让管理员执行：sudo bash <本配置目录>/install.sh\n", "WarningMsg" },
-      { "或临时用个人目录：NVIM_PLUGIN_ROOT=$HOME/.local/share/nvim/lazy nvim\n", "WarningMsg" },
-    }, true, {})
-    return
-  end
   vim.fn.mkdir(PLUGIN_ROOT, "p")
-  local out = vim.fn.system({
-    "git", "clone", "--filter=blob:none", "--branch=stable",
-    "https://github.com/folke/lazy.nvim.git", lazypath,
-  })
+
+  -- 支持镜像：GITHUB_MIRROR=https://ghfast.top nvim
+  local url = "https://github.com/folke/lazy.nvim.git"
+  local mirror = vim.env.GITHUB_MIRROR
+  if mirror and mirror ~= "" then
+    url = (mirror:gsub("/+$", "")) .. "/" .. url
+  end
+
+  local out = vim.fn.system({ "git", "clone", "--filter=blob:none", "--branch=stable", url, lazypath })
   if vim.v.shell_error ~= 0 then
     vim.api.nvim_echo({
       { "克隆 lazy.nvim 失败：\n", "ErrorMsg" },
       { out, "WarningMsg" },
+      { "\n可设镜像后重试：GITHUB_MIRROR=https://ghfast.top nvim\n", "WarningMsg" },
     }, true, {})
     return
   end
 end
 
 vim.opt.rtp:prepend(lazypath)
-
--- ---- 解析成功后按形态组装 rtp ----
--- lazy 默认会把 runtimepath reset 成
---   { stdpath("config"), stdpath("data")/site, lazy, VIMRUNTIME, lib, stdpath("config")/after }
--- 对"没有个人配置"的用户，stdpath("config") 是 ~/.config/nvim（不存在），
--- 于是 /etc/xdg/nvim 被整个丢掉 —— require("config.*") 和 import = "plugins"
--- 都会找不到文件，LazyVim 只加载核心插件。所以这里把配置目录显式加回去。
-local rtp_paths = { CONFIG_DIR }
-if has_system_site then
-  table.insert(rtp_paths, SYSTEM_SITE)
-end
-if mode == "personal" then
-  -- 个人形态：把个人 site 也带上（treesitter 编译出的 parser 落在那里）
-  table.insert(rtp_paths, vim.fn.stdpath("data") .. "/site")
-end
 
 require("lazy").setup({
   -- 【顺序要求】LazyVim 在 lua/lazyvim/config/init.lua:217-247 会检查 import 顺序：
@@ -126,9 +98,7 @@ require("lazy").setup({
   -- 违反就弹 "The order of your `lazy.nvim` imports is incorrect" 警告。
   --
   -- 踩过的坑：extras 原来写在 lua/plugins/extras.lua 里，由 `import = "plugins"`
-  -- 带进来。那样 spec.modules 的顺序变成
-  --   lazyvim.plugins, ..., plugins, extras.*
-  -- extras 落在 plugins 之后 → 每次启动都告警。
+  -- 带进来，extras 就落在 plugins 之后，每次启动都告警。
   -- 所以 extras 必须显式列在这里、且排在 `import = "plugins"` 之前；
   -- lua/plugins/extras.lua 现在只剩说明，返回空表。
   spec = {
@@ -148,16 +118,20 @@ require("lazy").setup({
     { import = "lazyvim.plugins.extras.lang.python" },
     { import = "lazyvim.plugins.extras.lang.json" },
     { import = "lazyvim.plugins.extras.lang.yaml" },
-    { import = "lazyvim.plugins.extras.lang.docker" },
+    -- 不启用 lang.docker：本机不写 Dockerfile，它会带来 hadolint 依赖和 dockerls
+
+    -- 调试：断点 / 单步 / 变量面板（适配器由 lang.go / lang.python 挂上，
+    -- 具体配置见 lua/plugins/dap.lua）
+    { import = "lazyvim.plugins.extras.dap.core" },
 
     -- ---- 本机自定义插件（必须最后）----
     { import = "plugins" },
   },
 
-  -- 插件目录：A 形态是全系统共享只读库，B 形态是个人数据目录
+  -- 插件目录：每个用户自己的 stdpath("data")/lazy
   root = PLUGIN_ROOT,
 
-  -- 锁文件放在配置目录里：A 形态所有用户版本一致且改不动，B 形态随配置仓库走
+  -- 锁文件跟着配置目录走；配置目录只读时用 state 目录里那份（见上文）
   lockfile = LOCKFILE,
 
   defaults = {
@@ -167,11 +141,8 @@ require("lazy").setup({
   },
 
   install = {
-    -- A 形态的普通用户没有写权限，禁止 lazy 尝试 clone（否则每次启动报错）；
-    -- root 运行时 writable=true，可以正常 :Lazy install。
-    -- B 形态 writable 恒为 true，首次启动自动装插件。
-    -- 设 NVIM_NO_AUTOINSTALL=1 可临时关闭自动安装（安装脚本预克隆时用）
-    missing = writable and vim.env.NVIM_NO_AUTOINSTALL ~= "1",
+    -- 首次启动自动装缺失插件；NVIM_NO_AUTOINSTALL=1 可临时关掉
+    missing = vim.env.NVIM_NO_AUTOINSTALL ~= "1",
     colorscheme = { "tokyonight", "habamax" },
   },
 
@@ -183,13 +154,16 @@ require("lazy").setup({
     filter = true,
   },
 
-  -- 关掉每小时的更新检查：共享库由管理员统一升级，各用户不必各自轮询 GitHub
+  -- 关掉每小时的更新检查：需要更新时手动 :Lazy update
   checker = { enabled = false },
 
   performance = {
     rtp = {
       reset = true,
-      paths = rtp_paths,
+      -- 显式保留配置目录：普通用户没有 ~/.config/nvim 时，
+      -- stdpath("config") 会指向一个不存在的目录，/etc/xdg/nvim 会被丢掉，
+      -- require("config.*") 和 import = "plugins" 就都找不到了。
+      paths = { CONFIG_DIR, SITE },
       disabled_plugins = {
         "gzip",
         "tarPlugin",

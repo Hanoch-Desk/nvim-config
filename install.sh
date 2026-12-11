@@ -1,16 +1,30 @@
 #!/usr/bin/env bash
 # =============================================================================
-# 系统级 Neovim 配置安装脚本（LazyVim + Flash + which-key，全用户共享）
+# 系统级 Neovim 配置安装脚本（LazyVim + Flash + which-key）
 #
-#   用法：sudo bash install.sh
+#   用法：sudo bash install.sh [--check]
+#         --check   只体检，不安装（新机器上先跑这个，30 秒出结论）
 #
-# 目标布局：
-#   /etc/xdg/nvim                    LazyVim 系统默认配置（root:root，只读）
+#   网络：默认直连 GitHub。链路慢时先设镜像（脚本下载 + 预热时的 git clone）：
+#         GITHUB_MIRROR=https://ghfast.top sudo -E bash install.sh
+#
+#   本脚本不再假设机器上已有这些，缺了会自己装或明确失败：
+#     neovim（<0.11 就换新）、tree-sitter CLI（没有它 parser 编译静默失败 0 个）、
+#     go（<1.22 就换新，gopls/dlv 靠它装）、gopls、dlv
+#
+# 目标布局（配置系统级、插件每用户）：
+#   /etc/xdg/nvim                    LazyVim 系统默认配置（root:root，只读，全用户共用）
 #   /etc/xdg/nvim-classic            旧的手写配置，命令 `nvim-classic` 打开
-#   /usr/local/share/nvim/lazy       全用户共享的插件库（root:root，只读）
-#   /usr/local/share/nvim/site       treesitter parser/queries（root 编译，全用户复用）
+#   ~/.local/share/nvim/lazy         每个用户自己的插件库（可写，:Lazy update 不需要 root）
+#   ~/.local/share/nvim/site         每个用户自己的 treesitter parser
 #   /opt/lua-language-server         Lua LSP
-#   /usr/local/bin/{lua-language-server,ruff,stylua,marksman,gofumpt,goimports,golangci-lint}
+#   /usr/local/go                    Go 工具链（官方 tarball）
+#   /usr/local/bin/{nvim,tree-sitter,lua-language-server,ruff,stylua,marksman,go,gofmt,gofumpt,goimports,gopls,dlv}
+#
+# 为什么不再用"全系统共享只读插件库"：
+#   共享库要求 root 预装、普通用户无写权限，一旦安装中断（库里只剩 lazy.nvim），
+#   所有用户的配置会整体加载失败（No specs found for module lazyvim.plugins），
+#   而且只读导致无法自愈。改成每用户插件后，首次启动自动装、坏了自己 :Lazy restore 就能修。
 #
 # 重复执行安全（幂等）。
 #
@@ -27,6 +41,8 @@
 #   5. 大仓库 git clone 在本网络会 `fatal: early EOF`。一律 --depth 1，
 #      失败则回落到 codeload tarball。
 #   6. headless 下 nvim 的 print() 常被吞，探针请用 io.stdout:write + flush。
+#   7. root 的 PATH 是 sudo 的 secure_path，看不到 /home/*/.local/bin。
+#      脚本内一律用 $NVIM_BIN 绝对路径，绝不裸调 nvim。
 # =============================================================================
 set -Eeuo pipefail
 
@@ -34,30 +50,137 @@ STAMP="$(date +%Y%m%d-%H%M%S)"
 LOG="/var/log/nvim-system-install.log"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-SHARED_LAZY=/usr/local/share/nvim/lazy
-SHARED_SITE=/usr/local/share/nvim/site
 SYS_CONF=/etc/xdg/nvim
 OLD_CONF=/etc/xdg/nvim-classic
 DOC_DIR=/usr/local/share/doc/nvim-system
+LEGACY_SHARED=/usr/local/share/nvim        # 旧方案的共享库，仅用于检测残留、提示清理
 
 LUA_LS_VER=3.19.2
 RUFF_VER=0.17.5
 STYLUA_VER=2.6.0
 MARKSMAN_VER=2026-02-08
+GO_MIN=1.22                      # 低于这个版本的 go 会被换掉（gopls/dlv 要求）
+
+NVIM_VER=v0.13.0                 # 配置要求 >=0.11（vim.uv + treesitter 主分支）
+TS_CLI_VER=0.27.2                # nvim-treesitter 主分支编译 parser 必需
+MIN_PLUGINS="${MIN_PLUGINS:-40}" # 少于这个数就算安装失败（装齐 50+ 个目录，含依赖）
+GITHUB_MIRROR="${GITHUB_MIRROR:-}" # 例：https://ghfast.top（留空=直连）
+NVIM_BIN=                        # 解析后的 nvim 绝对路径，全文只用它
+FAIL=0
+CHECK_ONLY=0
 
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ok()   { printf '\033[1;32m  ✓ %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33m  ! %s\033[0m\n' "$*"; }
+bad()  { printf '\033[1;31m  ✗ %s\033[0m\n' "$*"; FAIL=$((FAIL + 1)); }
+have() { command -v "$1" >/dev/null 2>&1; }
 
-[[ $EUID -eq 0 ]] || { echo "请用 root 运行：sudo bash $0"; exit 1; }
+ver_ge() { # ver_ge 0.13.0 0.11 → 前者是否 >= 后者
+  local a=${1//[!0-9.]/} b=${2//[!0-9.]/}
+  [[ -z "$a" ]] && return 1
+  local IFS=. i x y
+  local -a A B
+  read -r -a A <<<"$a"; read -r -a B <<<"$b"
+  for i in 0 1 2; do
+    x=${A[i]:-0}; y=${B[i]:-0}
+    (( 10#$x > 10#$y )) && return 0
+    (( 10#$x < 10#$y )) && return 1
+  done
+  return 0
+}
 
-exec > >(tee -a "$LOG") 2>&1
+mirror_url() { [[ -n "$GITHUB_MIRROR" ]] && printf '%s/%s' "${GITHUB_MIRROR%/}" "$1" || printf '%s' "$1"; }
+
+# dl <url> <out> [timeout]：断点续传 + 重试；直连失败自动改走镜像
+dl() {
+  local url="$1" out="$2" tmo="${3:-900}"
+  if curl -fsSL -C - --retry 3 --retry-delay 2 --connect-timeout 20 --max-time "$tmo" "$url" -o "$out"; then
+    return 0
+  fi
+  [[ -z "$GITHUB_MIRROR" ]] && return 1
+  warn "直连失败，改走镜像：$GITHUB_MIRROR"
+  curl -fsSL -C - --retry 3 --retry-delay 2 --connect-timeout 20 --max-time "$tmo" \
+    "$(mirror_url "$url")" -o "$out"
+}
+
+net_probe() { curl -sS -m 25 --connect-timeout 10 --retry 2 --retry-delay 2 -o /dev/null "$1" >/dev/null 2>&1; }
+
+# 安装前体检：只读检查，发现阻塞项就退出，绝不"装到一半再说"
+preflight() {
+  say "步骤 0/8  安装前体检"
+  FAIL=0
+
+  case "$(uname -m)" in
+    x86_64) ok "架构 x86_64" ;;
+    *) bad "架构 $(uname -m)：本脚本只提供 x86_64 二进制" ;;
+  esac
+
+  local free_mb
+  free_mb=$(df -Pk /usr/local 2>/dev/null | awk 'NR==2{print int($4/1024)}')
+  if [[ -n "${free_mb:-}" ]]; then
+    (( free_mb >= 1500 )) && ok "/usr/local 可用 ${free_mb}MB" || bad "/usr/local 仅剩 ${free_mb}MB（需要 ≥1.5GB）"
+  fi
+
+  if net_probe https://github.com; then
+    ok "github.com 可达"
+  elif [[ -n "$GITHUB_MIRROR" ]] && net_probe "$(mirror_url https://raw.githubusercontent.com/microsoft/vscode/main/README.md)"; then
+    warn "github.com 直连不通，但镜像可达，后续下载会走 GITHUB_MIRROR"
+  else
+    bad "github.com 与镜像都不通：先解决网络，或设 GITHUB_MIRROR=https://ghfast.top"
+  fi
+
+  # 旧方案的残留：共享库已经不用了，但留在盘上会让 nvim 的默认 rtp
+  # （/usr/local/share/nvim/site）带上残缺的 parser/queries，且白占空间。
+  if [[ -d "$LEGACY_SHARED" ]]; then
+    warn "检测到旧共享库残留 $LEGACY_SHARED（$(du -sh "$LEGACY_SHARED" 2>/dev/null | cut -f1)）：新方案不再使用，可删"
+  fi
+
+  # 个人配置优先于 /etc/xdg，装着它的人看到的是自己那份，不是本脚本部署的
+  local u h found_personal=0
+  while IFS=: read -r u _ uid _ _ h _; do
+    [[ "$uid" =~ ^[0-9]+$ ]] || continue
+    (( uid >= 1000 && uid < 65534 )) || continue
+    if [[ -f "$h/.config/nvim/init.lua" ]]; then
+      warn "用户 $u 有 $h/.config/nvim：优先级高于系统级，该用户不受本次安装影响"
+      found_personal=1
+    fi
+  done < /etc/passwd
+  (( found_personal == 0 )) || warn "以上用户如需系统配置，先自行移走 ~/.config/nvim"
+
+  (( FAIL == 0 )) || { bad "有 $FAIL 个阻塞项，已中止。可先单独体检：sudo bash $0 --check"; exit 1; }
+  ok "体检通过"
+}
+
+for a in "${@:-}"; do
+  case "$a" in
+    --check) CHECK_ONLY=1 ;;
+    -h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+  esac
+done
+
+if [[ $EUID -ne 0 && $CHECK_ONLY -eq 0 ]]; then
+  echo "请用 root 运行：sudo bash $0"
+  exit 1
+fi
+if [[ $EUID -eq 0 ]]; then
+  exec > >(tee -a "$LOG") 2>&1
+fi
+
+if (( CHECK_ONLY )); then
+  say "体检模式（--check）：只检查，不安装"
+  preflight
+  say "结论"
+  ok "没有阻塞项，可以执行：sudo bash $0"
+  exit 0
+fi
+
 say "安装开始 $(date)  日志：$LOG"
+preflight
 
 # -----------------------------------------------------------------------------
 # 0. 备份旧配置并转成 nvim-classic
 # -----------------------------------------------------------------------------
-say "步骤 1/7  备份旧系统配置 → $OLD_CONF"
+say "步骤 1/8  备份旧系统配置 → $OLD_CONF"
 if [[ -f "$SYS_CONF/init.lua" ]] && ! grep -q 'LazyVim\|lazyvim\|config.lazy' "$SYS_CONF/init.lua" 2>/dev/null; then
   rm -rf "$OLD_CONF"
   cp -a "$SYS_CONF" "$OLD_CONF"
@@ -72,7 +195,7 @@ fi
 # -----------------------------------------------------------------------------
 # 1. 部署系统级 LazyVim 配置
 # -----------------------------------------------------------------------------
-say "步骤 2/7  部署 LazyVim 配置 → $SYS_CONF"
+say "步骤 2/8  部署 LazyVim 配置 → $SYS_CONF"
 mkdir -p "$SYS_CONF"
 rm -rf "$SYS_CONF/lua/config" "$SYS_CONF/lua/plugins"
 # 仓库根就是配置根（便于 git clone <repo> ~/.config/nvim 直接用）
@@ -92,7 +215,7 @@ ok "配置已部署"
 # -----------------------------------------------------------------------------
 # 2. 系统级 LSP 服务器 / 格式化工具
 # -----------------------------------------------------------------------------
-say "步骤 3/7  安装系统级 LSP 与格式化工具"
+say "步骤 3/8  安装系统级 LSP 与格式化工具"
 
 install_lua_ls() {
   if command -v lua-language-server >/dev/null 2>&1; then
@@ -166,63 +289,98 @@ EOF
   ok "marksman ${MARKSMAN_VER} → /opt/marksman（DOTNET invariant globalization）"
 }
 
-install_go_tools() {
-  if ! command -v go >/dev/null 2>&1; then warn "未找到 go，跳过 go 工具链"; return; fi
-  local gobin=/usr/local/bin
-  export PATH="/usr/local/go/bin:$PATH"
-  export GOBIN="$gobin"
-  export GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
-  for t in mvdan.cc/gofumpt@latest golang.org/x/tools/cmd/goimports@latest; do
-    local bin=${t%%@*}; bin=${bin##*/}
-    if [[ -x "$gobin/$bin" ]]; then ok "$bin 已存在"; continue; fi
-    go install "$t" && ok "$bin → $gobin/$bin" || warn "$bin 安装失败（可忽略）"
-  done
-  # golangci-lint 不在 go install 的推荐路径上，走 release 压缩包
-  if ! command -v golangci-lint >/dev/null 2>&1; then
-    local v tmp; v="$(curl -fsSL --max-time 60 \
-      https://api.github.com/repos/golangci/golangci-lint/releases/latest \
-      | grep -o '"tag_name": *"v[^"]*"' | head -1 | sed 's/.*"v//;s/"//')"
-    if [[ -n "$v" ]]; then
-      tmp="$(mktemp -d)"
-      if curl -fsSL --max-time 900 --retry 2 \
-          "https://github.com/golangci/golangci-lint/releases/download/v${v}/golangci-lint-${v}-linux-amd64.tar.gz" \
-          -o "$tmp/g.tgz"; then
-        tar -xzf "$tmp/g.tgz" -C "$tmp"
-        install -m 755 "$(find "$tmp" -type f -name golangci-lint | head -1)" /usr/local/bin/golangci-lint
-        ok "golangci-lint $(/usr/local/bin/golangci-lint --version 2>&1 | head -1)"
-      else
-        warn "golangci-lint 下载失败（Go 项目的 lint 会不可用，可忽略）"
-      fi
-      rm -rf "$tmp"
+install_go() {
+  if have go; then
+    local v
+    v="$(go version 2>/dev/null | grep -oE 'go[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 | sed 's/^go//')" || true
+    if ver_ge "${v:-0}" "$GO_MIN"; then
+      ok "go $v 已存在（$(command -v go)）"
+      return 0
     fi
-  else
-    ok "golangci-lint 已存在"
+    warn "已有 go ${v:-?} 低于 $GO_MIN（gopls/dlv 需要），改装新版"
   fi
-}
 
-install_hadolint() {
-  if command -v hadolint >/dev/null 2>&1; then ok "hadolint 已存在"; return; fi
-  # apt 里没有 hadolint，只能取 release 二进制
-  local v tmp
-  v="$(curl -fsSL --max-time 60 https://api.github.com/repos/hadolint/hadolint/releases/latest \
-    | grep -o '"tag_name": *"v[^"]*"' | head -1 | sed 's/.*"v//;s/"//')"
-  [[ -n "$v" ]] || { warn "拿不到 hadolint 版本号，跳过"; return; }
+  # 版本：优先 golang.google.cn 的 JSON，其次阿里云镜像的目录列表，最后 go.dev。
+  # （本机实测 go.dev 不通；阿里云 70MB 包约 1 分钟）
+  local v="" tmp url
+  v="$(curl -fsSL --max-time 30 https://golang.google.cn/dl/?mode=json 2>/dev/null \
+    | grep -o '"version": *"go[0-9.]*"' | head -1 | sed 's/.*"go//;s/"//')" || true
+  if [[ -z "$v" ]]; then
+    v="$(curl -fsSL --max-time 30 https://mirrors.aliyun.com/golang/ 2>/dev/null \
+      | grep -oE 'go1\.[0-9]+\.[0-9]+\.linux-amd64\.tar\.gz' | sort -V | tail -1 \
+      | sed 's/^go//;s/\.linux-amd64\.tar\.gz$//')" || true
+  fi
+  if [[ -z "$v" ]]; then
+    v="$(curl -fsSL --max-time 30 https://go.dev/dl/?mode=json 2>/dev/null \
+      | grep -o '"version": *"go[0-9.]*"' | head -1 | sed 's/.*"go//;s/"//')" || true
+  fi
+  [[ -n "$v" ]] || { warn "拿不到 Go 版本号，跳过（Go 补全/调试将不可用）"; return 0; }
+
   tmp="$(mktemp -d)"
-  if curl -fsSL --max-time 600 --retry 2 \
-      "https://github.com/hadolint/hadolint/releases/download/v${v}/hadolint-linux-x86_64" \
-      -o "$tmp/hadolint"; then
-    install -m 755 "$tmp/hadolint" /usr/local/bin/hadolint
-    ok "hadolint $(/usr/local/bin/hadolint --version 2>&1 | head -1)"
-  else
-    warn "hadolint 下载失败（Dockerfile lint 会不可用，可忽略）"
+  for url in "https://mirrors.aliyun.com/golang/go${v}.linux-amd64.tar.gz" \
+             "https://go.dev/dl/go${v}.linux-amd64.tar.gz" \
+             "https://golang.google.cn/dl/go${v}.linux-amd64.tar.gz"; do
+    if curl -fsSL --retry 2 --connect-timeout 20 --max-time 900 "$url" -o "$tmp/go.tgz"; then
+      ok "Go 包来源：$url"
+      break
+    fi
+    warn "下载失败，改用下一个源：$url"
+  done
+  [[ -s "$tmp/go.tgz" ]] || { rm -rf "$tmp"; warn "Go 下载失败，跳过（Go 补全/调试将不可用）"; return 0; }
+
+  rm -rf /usr/local/go
+  if ! tar -C /usr/local -xzf "$tmp/go.tgz"; then
+    rm -rf "$tmp"
+    warn "Go 解压失败，跳过"
+    return 0
   fi
   rm -rf "$tmp"
+  # 用包装脚本固定 GOROOT：go 靠可执行文件位置推断 GOROOT，符号链接在部分场景会算错
+  cat > /usr/local/bin/go <<'EOF'
+#!/bin/sh
+export GOROOT=/usr/local/go
+exec /usr/local/go/bin/go "$@"
+EOF
+  cat > /usr/local/bin/gofmt <<'EOF'
+#!/bin/sh
+exec /usr/local/go/bin/gofmt "$@"
+EOF
+  chmod 755 /usr/local/bin/go /usr/local/bin/gofmt
+  ok "go $(/usr/local/bin/go version | awk '{print $3}') → /usr/local/go"
+}
+
+# Go 工具链：gofumpt / goimports / gopls / dlv
+# 不再装 golangci-lint（约 60MB，检查交给 gopls 的 staticcheck）
+install_go_tools() {
+  export PATH="/usr/local/go/bin:$PATH"
+  if ! command -v go >/dev/null 2>&1; then
+    warn "没有可用的 go，跳过 go 工具链"
+    return 0
+  fi
+  local gobin=/usr/local/bin
+  export GOBIN="$gobin"
+  export GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
+  for t in mvdan.cc/gofumpt@latest \
+           golang.org/x/tools/cmd/goimports@latest \
+           golang.org/x/tools/gopls@latest \
+           github.com/go-delve/delve/cmd/dlv@latest; do
+    local bin=${t%%@*}; bin=${bin##*/}
+    if [[ -x "$gobin/$bin" ]]; then
+      ok "$bin 已存在"
+      continue
+    fi
+    if go install "$t"; then
+      ok "$bin → $gobin/$bin"
+    else
+      warn "$bin 安装失败（可重跑本脚本续装）"
+    fi
+  done
 }
 
 install_npm_tools() {
   if ! command -v npm >/dev/null 2>&1; then warn "未找到 npm，跳过 Node LSP"; return; fi
   local pkgs=(basedpyright bash-language-server yaml-language-server
-              vscode-langservers-extracted dockerfile-language-server-nodejs)
+              vscode-langservers-extracted)
   for p in "${pkgs[@]}"; do
     if npm ls -g --depth=0 "$p" >/dev/null 2>&1; then ok "$p 已安装"; continue; fi
     npm install -g --no-fund --no-audit "$p" >/dev/null 2>&1 && ok "$p" || warn "$p 安装失败"
@@ -256,13 +414,13 @@ install_nerd_font() {
   if [[ "$n" -eq 0 ]]; then
     local v tmp
     v="$(curl -fsSL --max-time 60 https://api.github.com/repos/ryanoasis/nerd-fonts/releases/latest \
-      | grep -o '"tag_name": *"v[^"]*"' | head -1 | sed 's/.*"v//;s/"//')"
+      | grep -o '"tag_name": *"v[^"]*"' | head -1 | sed 's/.*"v//;s/"//')" || true
     if [[ -n "$v" ]]; then
       tmp="$(mktemp -d)"
       if curl -fsSL --max-time 900 --retry 2 \
           "https://github.com/ryanoasis/nerd-fonts/releases/download/v${v}/JetBrainsMono.tar.xz" \
           -o "$tmp/f.tar.xz"; then
-        tar -xJf "$tmp/f.tar.xz" -C "$dst" && n="$(ls -1 "$dst"/*.ttf 2>/dev/null | wc -l)"
+        tar -xJf "$tmp/f.tar.xz" -C "$dst" && n="$(ls -1 "$dst"/*.ttf 2>/dev/null | wc -l)" || true
       fi
       rm -rf "$tmp"
     fi
@@ -279,12 +437,96 @@ install_nerd_font() {
   fi
 }
 
+# Neovim 本体：以前的脚本完全不管它，于是在"新机器 + 用户级 nvim"上，
+# sudo 的 secure_path 看不到 nvim，步骤 5 静默失败，留下只有 lazy.nvim 的半成品共享库。
+# 现在统一保证：/usr/local/bin/nvim 一定存在且 >=0.11，全文只用 $NVIM_BIN 调用。
+nvim_wrapper() { # nvim_wrapper <真实 nvim 路径>：让 /usr/local/bin/nvim 对所有用户（含 root）可见
+  local src="$1"
+  if [[ "$src" == /usr/local/bin/nvim ]]; then NVIM_BIN=/usr/local/bin/nvim; return 0; fi
+  case "$src" in
+    /home/*) warn "nvim 在个人目录（$src），其他用户看不到；建议改成系统级安装" ;;
+  esac
+  cat > /usr/local/bin/nvim <<EOF
+#!/bin/sh
+exec "$src" "\$@"
+EOF
+  chmod 755 /usr/local/bin/nvim
+  NVIM_BIN=/usr/local/bin/nvim
+}
+
+install_neovim() {
+  local cand v found=""
+  for cand in "$(command -v nvim 2>/dev/null || true)" /usr/local/bin/nvim /usr/bin/nvim; do
+    [[ -n "$cand" && -x "$cand" ]] || continue
+    v="$("$cand" --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+    if ver_ge "${v:-0}" 0.11; then
+      ok "检测到 nvim $v（$cand）"
+      case "$cand" in
+        /home/*)
+          # /home/* 通常是 750，其他用户根本进不去，软链/包装脚本都会 command not found。
+          # 整份安装复制到 /opt 再暴露，避免"root 能用、别人不能用"。
+          local srcroot newbin
+          srcroot="$(cd "$(dirname "$cand")/.." && pwd)"
+          rm -rf "/opt/$(basename "$srcroot")"
+          if cp -a "$srcroot" /opt/ 2>/dev/null; then
+            newbin="/opt/$(basename "$srcroot")/bin/nvim"
+            if [[ -x "$newbin" ]]; then
+              nvim_wrapper "$newbin"
+              return 0
+            fi
+          fi
+          warn "复制 $srcroot 到 /opt 失败，改为下载官方构建"
+          break
+          ;;
+      esac
+      nvim_wrapper "$cand"
+      return 0
+    fi
+    [[ -z "$found" ]] && found="$cand（$v）"
+  done
+  [[ -n "$found" ]] && warn "已有 nvim $found 低于 0.11（配置用到 vim.uv / treesitter 主分支），改装新版"
+
+  local tmp; tmp="$(mktemp -d)"
+  if ! dl "https://github.com/neovim/neovim/releases/download/${NVIM_VER}/nvim-linux-x86_64.tar.gz" "$tmp/nvim.tar.gz" 600; then
+    bad "neovim 下载失败，机器上没有可用 nvim，无法继续"
+    rm -rf "$tmp"
+    exit 1
+  fi
+  rm -rf /opt/nvim-linux-x86_64
+  tar -xzf "$tmp/nvim.tar.gz" -C /opt
+  rm -rf "$tmp"
+  cat > /usr/local/bin/nvim <<'EOF'
+#!/bin/sh
+exec /opt/nvim-linux-x86_64/bin/nvim "$@"
+EOF
+  chmod 755 /usr/local/bin/nvim
+  NVIM_BIN=/usr/local/bin/nvim
+  ok "neovim $(/usr/local/bin/nvim --version | head -1 | awk '{print $2}') → /opt/nvim-linux-x86_64"
+}
+
+# tree-sitter CLI：nvim-treesitter 主分支靠 `tree-sitter build` 编译 parser。
+# 缺它时语法仓库全部下载成功、parser 产物 0 个，而日志里只有一句 Installed 0/N。
+install_ts_cli() {
+  if have tree-sitter; then ok "tree-sitter CLI 已存在：$(tree-sitter --version)"; return; fi
+  local tmp; tmp="$(mktemp -d)"
+  if dl "https://github.com/tree-sitter/tree-sitter/releases/download/v${TS_CLI_VER}/tree-sitter-cli-linux-x64.zip" "$tmp/ts.zip" 600; then
+    unzip -qo "$tmp/ts.zip" -d "$tmp"
+    install -m 755 "$(find "$tmp" -maxdepth 2 -type f -name tree-sitter | head -1)" /usr/local/bin/tree-sitter
+    ok "tree-sitter CLI $(/usr/local/bin/tree-sitter --version)"
+  else
+    warn "tree-sitter CLI 下载失败：parser 编译不出来，高亮会退化（不影响启动）"
+  fi
+  rm -rf "$tmp"
+}
+
+install_neovim
+install_ts_cli
 install_lua_ls
 install_ruff
 install_stylua
 install_marksman
+install_go
 install_go_tools
-install_hadolint
 install_npm_tools
 install_nerd_font
 
@@ -298,186 +540,18 @@ else
 fi
 
 # -----------------------------------------------------------------------------
-# 3. 共享目录骨架
-# -----------------------------------------------------------------------------
-say "步骤 4/7  创建共享目录"
-mkdir -p "$SHARED_LAZY" "$SHARED_SITE"/{parser,queries}
-ok "$SHARED_LAZY / $SHARED_SITE"
-
-# -----------------------------------------------------------------------------
-# 4. 预装 LazyVim 全量插件到共享库
-# -----------------------------------------------------------------------------
-say "步骤 5/7  预装插件到共享库（首次约 3-8 分钟）"
-export HOME=/root
-export XDG_CONFIG_DIRS=/etc/xdg
-
-# 大仓库 clone 在本网络会 early EOF，一律浅克隆 + tarball 兜底
-clone_plugin() {
-  local name="$1" url="$2"
-  [[ -d "$SHARED_LAZY/$name" && -n "$(ls -A "$SHARED_LAZY/$name" 2>/dev/null | grep -v '^\.git$' || true)" ]] && return 0
-  rm -rf "$SHARED_LAZY/$name"
-  if git clone --depth 1 --single-branch "$url" "$SHARED_LAZY/$name" 2>/dev/null; then
-    return 0
-  fi
-  # 回落：codeload tarball（无 .git，lazy 更新时会视为非 git 仓库）
-  # 注意：main 与 master 都要试 —— Comment.nvim / nvim-web-devicons 是 master。
-  local repo tmp br src
-  repo="$(echo "$url" | sed 's#https://github.com/##; s#\.git$##')"
-  tmp="$(mktemp -d)"
-  for br in main master; do
-    if curl -fsSL --max-time 900 --retry 2 \
-        "https://codeload.github.com/${repo}/tar.gz/refs/heads/${br}" -o "$tmp/p.tgz" 2>/dev/null \
-        && [[ -s "$tmp/p.tgz" ]]; then
-      tar -xzf "$tmp/p.tgz" -C "$tmp"
-      src="$(find "$tmp" -maxdepth 1 -type d -name "${repo##*/}-*" 2>/dev/null | head -1)"
-      if [[ -n "$src" ]]; then
-        cp -a "$src" "$SHARED_LAZY/$name"
-        break
-      fi
-    fi
-  done
-  rm -rf "$tmp"
-}
-
-clone_plugin lazy.nvim https://github.com/folke/lazy.nvim.git
-
-# 让 nvim 按配置把全部插件（含 extras）同步下来。
-# NVIM_NO_AUTOINSTALL 必须清空，否则 lazy 不会自动装缺失插件。
-env -u NVIM_NO_AUTOINSTALL nvim --headless "+Lazy! sync" +qa 2>&1 | tail -20 || warn "Lazy sync 有部分失败，继续"
-env -u NVIM_NO_AUTOINSTALL nvim --headless "+Lazy! sync" +qa 2>&1 | tail -5 || true
-ok "插件同步完成，共 $(ls -1 "$SHARED_LAZY" | wc -l) 个"
-
-# snacks.nvim 是 LazyVim 核心强依赖；它的 clone 最容易 early EOF 且失败后只剩 .git。
-# 这里显式体检，缺内容就补。
-if [[ -z "$(ls -A "$SHARED_LAZY/snacks.nvim" 2>/dev/null | grep -v '^\.git$' || true)" ]]; then
-  warn "snacks.nvim 内容缺失，改用 tarball 补装"
-  clone_plugin snacks.nvim https://github.com/folke/snacks.nvim.git
-fi
-ok "snacks.nvim 文件数：$(find "$SHARED_LAZY/snacks.nvim" -type f -not -path '*/.git/*' 2>/dev/null | wc -l)"
-
-# 逐插件体检：任何目录只有 .git 或 0 文件都要重装
-#
-# 实测背景：普通用户若对共享库有写权限（例如手工 chmod 过），
-# lazy.nvim 在某些收尾路径上会把目录清成空壳（只留一个空目录）。
-# 正常权限（root:root 755）下不会发生，但装机脚本必须能自愈。
-for d in "$SHARED_LAZY"/*/; do
-  [[ -d "$d" ]] || continue
-  name="$(basename "$d")"
-  n="$(find "$d" -type f -not -path '*/.git/*' 2>/dev/null | wc -l)"
-  if [[ "$n" -eq 0 ]]; then
-    warn "$name 有 0 个文件，重装"
-    # 先取 remote url，再删目录 —— 删完就取不到了（原脚本的 bug）
-    url="$(git -C "$d" config --get remote.origin.url 2>/dev/null || true)"
-    rm -rf "$d"
-    if [[ -z "$url" ]]; then
-      # 无 .git 的（tarball 装法）从已知映射回填
-      case "$name" in
-        atone.nvim)        url=https://github.com/XXiaoA/atone.nvim.git ;;
-        snacks.nvim)       url=https://github.com/folke/snacks.nvim.git ;;
-        Comment.nvim)      url=https://github.com/numToStr/Comment.nvim.git ;;
-        cmp-nvim-lua)      url=https://github.com/hrsh7th/cmp-nvim-lua.git ;;
-        nvim-web-devicons) url=https://github.com/nvim-tree/nvim-web-devicons.git ;;
-        toggleterm.nvim)   url=https://github.com/akinsho/toggleterm.nvim.git ;;
-      esac
-    fi
-    [[ -n "$url" ]] && clone_plugin "$name" "$url" || warn "$name 无已知来源，跳过"
-  fi
-done
-
-# atone.nvim（撤销树）用 `cmd = "Atone"` 懒加载。Lazy sync 只负责 spec 里
-# 由 import 声明过的仓库，atone 是我们自定义的 spec，这里显式补装，
-# 否则首次按 <leader>uU 会报 plugin not installed。
-# 用 tarball 装（无 .git）：git clone 本仓库实测报 GnuTLS recv error (-110)。
-if [[ ! -d "$SHARED_LAZY/atone.nvim/lua/atone" ]]; then
-  warn "atone.nvim 缺失，补装"
-  clone_plugin atone.nvim https://github.com/XXiaoA/atone.nvim.git
-fi
-ok "atone.nvim 文件数：$(find "$SHARED_LAZY/atone.nvim" -type f -not -path '*/.git/*' 2>/dev/null | wc -l)"
-
-# toggleterm.nvim（可切换终端）用 cmd = {"ToggleTerm","TermExec"} 懒加载，
-# 但它不是 LazyVim extra，Lazy sync 不会装它，必须显式补。
-# 注意 Trouble 不需要这一步：它已在 LazyVim 核心（plugins/editor.lua:205-255）。
-if [[ ! -d "$SHARED_LAZY/toggleterm.nvim/lua/toggleterm" ]]; then
-  warn "toggleterm.nvim 缺失，补装"
-  clone_plugin toggleterm.nvim https://github.com/akinsho/toggleterm.nvim.git
-fi
-ok "toggleterm.nvim 文件数：$(find "$SHARED_LAZY/toggleterm.nvim" -type f -not -path '*/.git/*' 2>/dev/null | wc -l)"
-
-# telescope-fzf-native 是 C 扩展，必须在共享库里预先编译好。
-# 不编译的后果：LazyVim plugins/extras/editor/telescope.lua:67-70 的
-#   enabled = build_cmd ~= nil
-# 会让整条 dependency 被禁用，telescope 退回纯 Lua 排序（正确但慢），
-# 而且每次加载都会尝试 lazy.build() —— 普通用户对 shared 库没有写权限，必然失败。
-if [[ -d "$SHARED_LAZY/telescope-fzf-native.nvim" ]]; then
-  if [[ ! -f "$SHARED_LAZY/telescope-fzf-native.nvim/build/libfzf.so" ]]; then
-    if command -v make >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
-      make -C "$SHARED_LAZY/telescope-fzf-native.nvim" >/dev/null 2>&1 \
-        && ok "telescope-fzf-native 已编译（$(stat -c%s "$SHARED_LAZY/telescope-fzf-native.nvim/build/libfzf.so") 字节）" \
-        || warn "telescope-fzf-native 编译失败（不影响使用，排序会退回 Lua 实现）"
-    else
-      warn "缺少 make/cc，跳过 telescope-fzf-native 编译"
-    fi
-  else
-    ok "telescope-fzf-native 已编译"
-  fi
-fi
-# -----------------------------------------------------------------------------
-say "步骤 6/7  编译 treesitter parser（共享，全用户复用）"
-LANGS="bash c diff html javascript jsdoc json lua luadoc luap markdown markdown_inline printf python query regex toml tsx typescript vim vimdoc xml yaml go gomod gosum dockerfile gitignore gitcommit"
-
-# install_dir 由 plugins/treesitter.lua 指定为 $SHARED_SITE
-env -u NVIM_NO_AUTOINSTALL nvim --headless -c "lua
-  local ok, TS = pcall(require, 'nvim-treesitter')
-  if not ok then
-    io.stdout:write('nvim-treesitter 未加载，跳过 parser 编译\n')
-  else
-    local langs = vim.split('${LANGS}', '%s+', { trimempty = true })
-    if TS.install then
-      TS.install(langs, { summary = true }):wait(900000)
-    else
-      vim.cmd('TSInstallSync ' .. table.concat(langs, ' '))
-    end
-  end
-" -c "qa!" 2>&1 | tail -12 || warn "部分 parser 编译失败"
-ok "parser 数量：$(ls -1 "$SHARED_SITE/parser" 2>/dev/null | wc -l)"
-
-# -----------------------------------------------------------------------------
-# 6. 生成 lockfile（lazy 的 :Lazy lock 在 headless 下写不全）
-# -----------------------------------------------------------------------------
-say "步骤 6.5/7  生成 lazy-lock.json"
-env -u NVIM_NO_AUTOINSTALL nvim --headless -c "lua
-  local lazy = require('lazy.core.config')
-  local out = {}
-  for name, p in pairs(lazy.plugins) do
-    if p.dir and vim.fn.isdirectory(p.dir) == 1 then
-      local sha = vim.fn.systemlist({ 'git', '-C', p.dir, 'rev-parse', 'HEAD' })[1]
-      local br = vim.fn.systemlist({ 'git', '-C', p.dir, 'branch', '--show-current' })[1]
-      if sha and sha:match('^%x+$') then
-        if not br or br == '' then
-          for _, l in ipairs(vim.fn.systemlist({ 'git', '-C', p.dir, 'remote', 'show', 'origin' })) do
-            local b = l:match('HEAD branch: (%S+)'); if b then br = b end
-          end
-        end
-        out[name] = { branch = br ~= '' and br or 'main', commit = sha }
-      end
-    end
-  end
-  local f = assert(io.open('/etc/xdg/nvim/lazy-lock.json', 'w'))
-  f:write(vim.json.encode(out)); f:close()
-  io.stdout:write('lockfile: ' .. vim.tbl_count(out) .. ' 个插件\n')
-" -c "qa!" 2>&1 | grep -a lockfile || warn "lockfile 生成失败（不影响使用）"
-
-# -----------------------------------------------------------------------------
 # 7. nvim-classic 包装脚本
 # -----------------------------------------------------------------------------
-say "步骤 7/7  安装 nvim-classic 包装脚本"
-cat > /usr/local/bin/nvim-classic <<'EOF'
+say "步骤 4/8  安装 nvim-classic 包装脚本"
+# 目标路径在安装时解析成绝对路径：不再写死 /usr/local/bin/nvim（apt 装是 /usr/bin/nvim，
+# 用户级装是 ~/.local/bin/nvim，写死就会 command not found）
+cat > /usr/local/bin/nvim-classic <<EOF
 #!/bin/sh
 # 用旧的手写配置（/etc/xdg/nvim-classic）启动 Neovim
-NVIM_APPNAME=nvim-classic exec /usr/local/bin/nvim "$@"
+NVIM_APPNAME=nvim-classic exec ${NVIM_BIN:-/usr/local/bin/nvim} "\$@"
 EOF
 chmod 755 /usr/local/bin/nvim-classic
-ok "/usr/local/bin/nvim-classic"
+ok "/usr/local/bin/nvim-classic → ${NVIM_BIN:-/usr/local/bin/nvim}"
 
 # -----------------------------------------------------------------------------
 # 7.5 部署使用手册（/usr/local/share/doc/nvim-system）
@@ -487,7 +561,7 @@ ok "/usr/local/bin/nvim-classic"
 #     runtime 文件扫描，没有必要；
 #   - 用户平时用 less / cat 或 nvim 直接打开更方便，也能被 <leader>uH 命中。
 # -----------------------------------------------------------------------------
-say "步骤 7.5/7  部署使用手册 → $DOC_DIR"
+say "步骤 5/8  部署使用手册 → $DOC_DIR"
 install -d -m755 -o root -g root "$DOC_DIR"
 for f in USAGE.md README.md; do
   if [[ -f "$SRC_DIR/$f" ]]; then
@@ -499,48 +573,127 @@ for f in USAGE.md README.md; do
 done
 
 # -----------------------------------------------------------------------------
-# 8. 权限收敛：root 所有 + 全局可读
+# 8. 权限收敛：配置 root 所有 + 全局可读
+#    插件库在用户自己家中，不归 root 管，这里不碰。
 # -----------------------------------------------------------------------------
-say "收紧权限"
-chown -R root:root "$SHARED_LAZY" "$SHARED_SITE" "$SYS_CONF" /opt/lua-language-server 2>/dev/null || true
+say "步骤 6/8  收紧权限"
+chown -R root:root "$SYS_CONF" /opt/lua-language-server 2>/dev/null || true
 [[ -d "$OLD_CONF" ]] && chown -R root:root "$OLD_CONF" 2>/dev/null || true
 [[ -d /opt/marksman ]] && chown -R root:root /opt/marksman 2>/dev/null || true
-chmod -R a+rX "$SHARED_LAZY" "$SHARED_SITE" "$SYS_CONF"
+chmod -R a+rX "$SYS_CONF"
 [[ -d "$OLD_CONF" ]] && chmod -R a+rX "$OLD_CONF" || true
-ok "权限已设置为 root:root + 全局可读"
+ok "配置 root:root + 全局可读；插件目录在各用户自己的 ~/.local/share/nvim 下"
 
 # -----------------------------------------------------------------------------
-# 9. 冒烟测试
+# 9. 首启预热 + 冒烟测试：以普通用户身份真正跑一次
+#
+# 插件现在属于每个用户（~/.local/share/nvim/lazy），所以这里替他完成第一次启动：
+#   :Lazy! restore → 按 lazy-lock.json 的锁定版本装齐（首次 3-8 分钟）
+# 装完他第一次打开 nvim 就是热启动，不会看到满屏 "plugin not installed"。
+# 失败直接 exit 1：留一个起不来的系统级配置没有意义。
 # -----------------------------------------------------------------------------
-say "冒烟测试（以非 root 用户验证配置可加载）"
+say "步骤 7/8  首启预热 + 冒烟测试（首次约 3-8 分钟）"
 PROBE_USER="$(awk -F: '$3>=1000 && $3<65534 && $7 !~ /nologin|false/ {print $1; exit}' /etc/passwd)"
-if [[ -n "$PROBE_USER" ]]; then
+UHOME=
+PLUGINS=0
+PARSERS=0
+
+if [[ -z "$PROBE_USER" ]]; then
+  warn "找不到可用的非 root 用户，跳过预热（插件会在各自首启时自行安装）"
+else
+  UHOME="$(getent passwd "$PROBE_USER" | cut -d: -f6)"
+  [[ -n "$UHOME" ]] || UHOME="/home/$PROBE_USER"
+  ok "探针用户：$PROBE_USER（$UHOME）"
+
+  # 空的 XDG_CONFIG_HOME 用来挡住 ~/.config/nvim：否则探针用户若有个人配置，
+  # 这里测的就是他那一份，系统级配置坏了也会"通过"。
+  ISOLATE="$(mktemp -d)"; chmod 755 "$ISOLATE"
+
+  # 镜像：给这次预热的 git 进程临时注入 insteadOf。只作用于本命令，
+  # 不写 ~/.gitconfig 也不写系统配置，避免以后 push 也走第三方代理。
+  git_env=()
+  if [[ -n "$GITHUB_MIRROR" ]]; then
+    git_env=(
+      GIT_CONFIG_COUNT=1
+      "GIT_CONFIG_KEY_0=url.${GITHUB_MIRROR%/}/https://github.com/.insteadOf"
+      "GIT_CONFIG_VALUE_0=https://github.com/"
+    )
+    ok "预热走镜像 $GITHUB_MIRROR（仅本次命令，不改 git 配置）"
+  fi
+
+  timeout 1200 sudo -u "$PROBE_USER" env XDG_CONFIG_HOME="$ISOLATE" XDG_CONFIG_DIRS=/etc/xdg \
+    GITHUB_MIRROR="$GITHUB_MIRROR" "${git_env[@]}" \
+    "$NVIM_BIN" --headless "+Lazy! restore" +qa 2>&1 | tail -3 || true
+
+  PLUGINS="$(find "$UHOME/.local/share/nvim/lazy" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)" || true
+  if (( PLUGINS < MIN_PLUGINS )); then
+    warn "restore 后只有 $PLUGINS 个插件，再用 install 补一轮"
+    timeout 1200 sudo -u "$PROBE_USER" env XDG_CONFIG_HOME="$ISOLATE" XDG_CONFIG_DIRS=/etc/xdg \
+      GITHUB_MIRROR="$GITHUB_MIRROR" "${git_env[@]}" \
+      "$NVIM_BIN" --headless "+Lazy! install" +qa 2>&1 | tail -3 || true
+    PLUGINS="$(find "$UHOME/.local/share/nvim/lazy" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)" || true
+  fi
+  PARSERS="$(find "$UHOME/.local/share/nvim/site/parser" -maxdepth 1 -name '*.so' 2>/dev/null | wc -l)" || true
+
   D="$(mktemp -d)"; chmod 755 "$D"
   printf 'local M = {}\nreturn M\n' > "$D/a.lua"
-  cat > "$D/c.lua" <<'LUA'
+  cat > "$D/c.lua" <<LUA
 local p = require("lazy.core.config").plugins
 local n = 0; for _ in pairs(p) do n = n + 1 end
-local ok = p["LazyVim"] ~= nil and p["flash.nvim"] ~= nil and p["which-key.nvim"] ~= nil and n > 30
+local ok = p["LazyVim"] ~= nil and p["flash.nvim"] ~= nil and p["which-key.nvim"] ~= nil and n >= ${MIN_PLUGINS}
 io.stdout:write((ok and "SMOKE PASS" or "SMOKE FAIL") .. " declared=" .. n .. "\n")
 io.stdout:flush(); vim.cmd("qa!")
 LUA
   chmod -R a+rX "$D"
-  R="$(sudo -u "$PROBE_USER" bash -lc "cd '$D' && timeout 90 nvim --headless a.lua -c 'luafile $D/c.lua' 2>&1" | grep -a SMOKE | head -1)"
-  [[ "${R:0:10}" == "SMOKE PASS" ]] && ok "$PROBE_USER: $R" || warn "$PROBE_USER: ${R:-无输出}"
-  rm -rf "$D"
-else
-  warn "找不到可用的非 root 用户，跳过冒烟测试"
+  R="$(sudo -u "$PROBE_USER" env XDG_CONFIG_HOME="$ISOLATE" XDG_CONFIG_DIRS=/etc/xdg bash -lc "cd '$D' && timeout 120 ${NVIM_BIN} --headless a.lua -c 'luafile $D/c.lua' 2>&1" | grep -a SMOKE | head -1)"
+  [[ "${R:0:13}" == "SMOKE PASS" ]] && ok "$PROBE_USER: $R" || warn "$PROBE_USER: ${R:-无输出}"
+  rm -rf "$D" "$ISOLATE"
 fi
+
+# -----------------------------------------------------------------------------
+# 10. 结果校验：硬指标不达标就 exit 1
+# -----------------------------------------------------------------------------
+say "步骤 8/8  结果校验"
+FAIL=0
+[[ -f "$SYS_CONF/init.lua" ]] || bad "$SYS_CONF/init.lua 未部署"
+[[ -f "$SYS_CONF/lua/config/lazy.lua" ]] || bad "$SYS_CONF/lua/config/lazy.lua 未部署"
+[[ -f "$SYS_CONF/lazy-lock.json" ]] || bad "$SYS_CONF/lazy-lock.json 未部署"
+for b in nvim tree-sitter lua-language-server marksman ruff stylua; do have "$b" || bad "缺 $b"; done
+# Go 链：装不上只提醒，不阻塞（配置本身没有它也能跑，只是没有补全/调试）
+for b in go gopls dlv; do have "$b" || warn "缺 $b：Go 补全/调试不可用（可重跑脚本或手动装）"; done
+[[ -x /usr/local/bin/nvim-classic ]] || bad "nvim-classic 未安装"
+if [[ -n "$PROBE_USER" ]]; then
+  (( PLUGINS >= MIN_PLUGINS )) || bad "$PROBE_USER 的插件库不完整（$PLUGINS 个，需 ≥$MIN_PLUGINS）"
+fi
+
+# 硬门槛：按系统级 rtp 用 root 再加载一次（root 没有插件，只验证配置本身能解析）
+ROOT_ISOLATE="$(mktemp -d)"; chmod 755 "$ROOT_ISOLATE"
+if XDG_CONFIG_HOME="$ROOT_ISOLATE" XDG_CONFIG_DIRS=/etc/xdg HOME=/root NVIM_NO_AUTOINSTALL=1 "$NVIM_BIN" --headless -c "qa!" 2>&1 | grep -qiE "error|E[0-9]+:"; then
+  bad "系统级配置加载报错（见上）"
+else
+  ok "系统级配置可正常加载"
+fi
+rm -rf "$ROOT_ISOLATE"
+
+(( FAIL == 0 )) || { bad "校验未通过（$FAIL 项），退出码 1"; exit 1; }
 
 say "安装完成 ✓"
 cat <<EOF
 
+  配置：$SYS_CONF（root 所有、只读，全用户共用同一份）
+  插件：每个用户自己的 ~/.local/share/nvim/lazy（已为 ${PROBE_USER:-首个用户} 预装 $PLUGINS 个）
+  parser：~/.local/share/nvim/site（首次打开对应文件时按需编译，当前 $PARSERS 个）
+
   使用方式：
-    nvim             → LazyVim（系统默认，全用户共享插件库）
+    nvim             → LazyVim（系统默认配置）
     nvim-classic     → 旧的手写配置
 
-  升级插件（需要 root）：
-    sudo -i nvim  →  :Lazy update  →  :TSUpdate  →  :qa
+  Go 工具链：/usr/local/go + gopls + dlv（供补全/调试；缺了看日志）
+  升级插件（不需要 root，各用户各自升级自己的那份）：
+    nvim  →  :Lazy update  →  :TSUpdate  →  :qa
+
+  旧共享库若还在 /usr/local/share/nvim，可以删掉回收空间：
+    sudo rm -rf /usr/local/share/nvim
 
   日志：$LOG
 EOF

@@ -7,7 +7,7 @@
 > which-key 会弹出当前可用的完整按键表。记不住就按空格等它。
 
 ---
-Trouble
+
 ## 零、第一次打开
 
 ```bash
@@ -27,6 +27,21 @@ nvim-classic    # 旧的手写配置（想对比或回退时用）
 | **打开本手册** | `<leader>uH` |
 
 > `leader` 键 = **空格**。下文的 `<leader>ff` 就是「空格 f f」。
+
+---
+
+## 零之二、这套配置是谁的、我能不能改
+
+| 情况 | 生效的配置 | 插件 |
+|---|---|---|
+| 你没有 `~/.config/nvim` | `/etc/xdg/nvim`（管理员统一装） | `~/.local/share/nvim/lazy`（你自己的） |
+| 你有 `~/.config/nvim` | 你自己那份，系统配置不再加载 | 由你自己那份决定 |
+
+**插件永远归你自己**：可以 `:Lazy update`、`:Lazy restore`、`:TSUpdate`，不需要 sudo。
+**配置归管理员**：`/etc/xdg/nvim` 是 root 只读，改它要 sudo。
+
+只想改键位不必接管整份配置，见第十一之二节；想连配置一起改，就 clone 一份到
+`~/.config/nvim`——这时系统配置对你失效，是预期行为。
 
 ---
 
@@ -257,10 +272,9 @@ s  →  输入 "usr"  →  所有 usr 处出现 a b c d  →  按 c  →  光标
 | bash / sh | bashls |
 | json | jsonls |
 | yaml | yamlls |
-| dockerfile | dockerls |
 | markdown | marksman |
 
-全部是系统级安装，18 个用户共用，**不需要各人再下载**。
+全部由系统级安装，全用户共用一份，**不需要各人再下载**。
 
 ### 格式化
 
@@ -279,7 +293,17 @@ Go 文件格式化会依次尝试 `gofumpt` → `goimports` → `gofmt`（旧配
 
 普通 `u` 只能线性撤销，一旦撤销后做了新改动，之前的分支就找不回来了。
 撤销树把**所有历史状态**画成树，可以跳到任意分支。
-| 键 | 作用 | |---|---| | `<leader>uU` | 打开/关闭撤销树 | | `:Atone` | 同上 | | `:Atone help` | 完整按键表 | ### 树里怎么操作 | 键 | 作用 | |---|---|
+
+| 键 / 命令 | 作用 |
+|---|---|
+| `<leader>uU` | 打开/关闭撤销树 |
+| `:Atone` | 同上 |
+| `:Atone help` | 完整按键表 |
+
+### 树里怎么操作
+
+| 键 | 作用 |
+|---|---|
 | `j` / `k` | 上下移动节点（支持 `3j` 这种计数） |
 | `<CR>` | **跳转到该节点的状态**（核心操作） |
 | `G` / `gg` | 跳到末尾 / 开头节点 |
@@ -348,7 +372,7 @@ Go 文件格式化会依次尝试 `gofumpt` → `goimports` → `gofmt`（旧配
 |---|---|
 | `<C-h/j/k/l>` | 切到左/下/上/右窗口 |
 | `<C-Up/Down>` | 增大 / 减小窗口高度（**旧配置保留**） |
- `<C-Left/Right>` | 减小 / 增大窗口宽度（**旧配置保留**） |
+| `<C-Left/Right>` | 减小 / 增大窗口宽度（**旧配置保留**） |
 | `<leader>-` | 水平分屏（下方） |
 | `<leader>\|` | 垂直分屏（右侧） |
 | `<leader>wd` | 关闭当前窗口 |
@@ -536,7 +560,7 @@ sudo $EDITOR /etc/xdg/nvim/lua/config/keymaps.lua
 |---|---|
 | `~/.config/nvim/lua/config/keymaps-local.lua` | **不用**，重开 nvim 即可 |
 | `/etc/xdg/nvim/lua/config/keymaps.lua` | 不用，但要确认权限还是 root:root、其他人可读 |
-| 往 `/etc/xdg/nvim/lua/plugins/` 加了新插件 | **要**，因为新插件需要装进共享库 |
+| 往 `/etc/xdg/nvim/lua/plugins/` 加了新插件 | **不用**。各用户下次启动会自动装进他自己的库（首次会慢几十秒） |
 
 修改系统文件后建议顺手校验一下，避免别人读不了：
 
@@ -652,8 +676,12 @@ WSL 下走 `wl-copy`（WSLg）或 `xsel`，两者都已安装。
 | 现象 | 原因 / 处理 |
 |---|---|
 | 图标显示成方框 | 终端字体不是 Nerd Font。检查 Windows Terminal 设置为 `JetBrainsMono Nerd Font Mono` |
-| `:Lazy update` 报权限错误 | **这是设计如此**。普通用户只读，升级要找管理员 |
-| 想装新插件 | 需要 root。让管理员改 `/etc/xdg/nvim/lua/plugins/` 下的文件并跑 `install.sh` |
+| `:Lazy update` 报权限错误 | 插件和锁文件都归你自己，正常不该报。若报错，检查 `~/.local/share/nvim` 与 `~/.local/state/nvim` 是否可写 |
+| 想装新插件 | 不需要 root：`~/.config/nvim/lua/plugins/` 放你自己的 spec（等于接管整份配置），或让管理员加进系统配置 |
+| 装插件 / 更新特别慢 | 退出后在启动时加镜像：`GITHUB_MIRROR=https://ghfast.top nvim`，本次会话里的 git 都走镜像 |
+| 装了系统配置但我这边没变化 | 你有 `~/.config/nvim`，它优先于 `/etc/xdg/nvim`。二选一 |
+| `No specs found for module "lazyvim.plugins"` | 插件库残缺，`:Lazy restore`；仍不行就 `rm -rf ~/.local/share/nvim/lazy` 重开 |
+| Go 没有补全、调试提示缺 dlv | 重跑 `sudo bash install.sh` 会补 Go+gopls+dlv；或 `go install github.com/go-delve/delve/cmd/dlv@latest` |
 | 某个 LSP 没启动 | 用 `<leader>cl` 看当前文件的服务器，或 `:checkhealth lsp` |
 | 想重启 LSP | `:lua vim.lsp.stop_client(vim.lsp.get_clients())` 后重新打开文件 |
 | 想回退到旧配置 | 用 `nvim-classic` 命令 |
@@ -667,7 +695,7 @@ WSL 下走 `wl-copy`（WSLg）或 `xsel`，两者都已安装。
 nvim --headless -c 'lua local p=require("lazy.core.config").plugins
   local n=0 for _ in pairs(p) do n=n+1 end
   io.stdout:write("declared="..n.."\n") io.stdout:flush()' -c 'qa!'
-# 期望 declared=44
+# 干净克隆期望 51（有个人 spec 会更多），只有十几个说明没装齐
 
 # 健康检查
 nvim +checkhealth

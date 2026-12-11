@@ -1,26 +1,22 @@
--- Treesitter：parser 编译到系统共享目录，全用户复用
-local SYSTEM_SITE = "/usr/local/share/nvim/site"
-local writable = (vim.uv or vim.loop).fs_access(SYSTEM_SITE, "W") == true
-
+-- Treesitter：parser 编译到各用户自己的 stdpath("data")/site
+--
+-- 以前编译到 /usr/local/share/nvim/site（root 所有），普通用户不可写，
+-- 结果是"要么管理员预先装好、要么每次打开文件报 E739"。现在跟随用户：
+-- 第一次打开某种文件时按需编译，坏了自己 :TSUpdate 就能修。
 return {
   {
     "nvim-treesitter/nvim-treesitter",
     opts = function(_, opts)
-      -- 解析器统一放在 /usr/local/share/nvim/site/parser（root 编译一次，所有人共用）
-      opts.install_dir = SYSTEM_SITE
-
-      -- 普通用户没有写权限：不要尝试自动 TSInstall，否则每次开文件都报权限错误。
-      -- 需要的语言由管理员用 sudo nvim 执行 :TSInstall <lang> 统一添加。
-      if not writable then
-        opts.ensure_installed = {}
-      else
-        opts.ensure_installed = {
-          "bash", "c", "diff", "html", "javascript", "jsdoc", "json",
-          "lua", "luadoc", "luap", "markdown", "markdown_inline",
-          "printf", "python", "query", "regex", "toml", "tsx",
-          "typescript", "vim", "vimdoc", "xml", "yaml",
-        }
-      end
+      opts.install_dir = vim.fn.stdpath("data") .. "/site"
+      -- 按「shell / Python / Go + 日常」裁剪：去掉 html/javascript/jsdoc/
+      -- tsx/typescript/xml 六个前端 parser（用不到，还占编译时间）；
+      -- 补上 gomod / gosum，否则 go.mod 没有高亮。
+      opts.ensure_installed = {
+        "bash", "c", "diff", "go", "gomod", "gosum", "json",
+        "lua", "luadoc", "luap", "markdown", "markdown_inline",
+        "printf", "python", "query", "regex", "toml",
+        "vim", "vimdoc", "yaml",
+      }
     end,
   },
 }
