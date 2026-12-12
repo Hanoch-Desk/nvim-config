@@ -64,6 +64,7 @@ GO_MIN=1.22                      # 低于这个版本的 go 会被换掉（gopls
 NVIM_VER=v0.13.0                 # 配置要求 >=0.11（vim.uv + treesitter 主分支）
 TS_CLI_VER=0.27.2                # nvim-treesitter 主分支编译 parser 必需
 MIN_PLUGINS="${MIN_PLUGINS:-40}" # 少于这个数就算安装失败（装齐 50+ 个目录，含依赖）
+EXPECT="$MIN_PLUGINS"           # 锁文件里的插件数，部署完成后按实际条目更新
 GITHUB_MIRROR="${GITHUB_MIRROR:-}" # 例：https://ghfast.top（留空=直连）
 NVIM_BIN=                        # 解析后的 nvim 绝对路径，全文只用它
 FAIL=0
@@ -588,11 +589,11 @@ ok "配置 root:root + 全局可读；插件目录在各用户自己的 ~/.local
 # 9. 首启预热 + 冒烟测试：以普通用户身份真正跑一次
 #
 # 插件现在属于每个用户（~/.local/share/nvim/lazy），所以这里替他完成第一次启动：
-#   :Lazy! restore → 按 lazy-lock.json 的锁定版本装齐（首次 3-8 分钟）
+#   :Lazy! restore → 按 lazy-lock.json 的锁定版本装齐（首次 5-15 分钟，视网络）
 # 装完他第一次打开 nvim 就是热启动，不会看到满屏 "plugin not installed"。
 # 失败直接 exit 1：留一个起不来的系统级配置没有意义。
 # -----------------------------------------------------------------------------
-say "步骤 7/8  首启预热 + 冒烟测试（首次约 3-8 分钟）"
+say "步骤 7/8  首启预热 + 冒烟测试（首次约 5-15 分钟，视网络）"
 PROBE_USER="$(awk -F: '$3>=1000 && $3<65534 && $7 !~ /nologin|false/ {print $1; exit}' /etc/passwd)"
 UHOME=
 PLUGINS=0
@@ -625,14 +626,36 @@ else
     GITHUB_MIRROR="$GITHUB_MIRROR" "${git_env[@]}" \
     "$NVIM_BIN" --headless "+Lazy! restore" +qa 2>&1 | tail -3 || true
 
-  PLUGINS="$(find "$UHOME/.local/share/nvim/lazy" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)" || true
-  if (( PLUGINS < MIN_PLUGINS )); then
-    warn "restore 后只有 $PLUGINS 个插件，再用 install 补一轮"
+  # 判断"装好了"的标准不是目录存在——clone 失败也会留下空壳目录，lazy 会当它已装。
+  # 这里只认 .git/HEAD 有内容的目录，损坏的删掉重装，最多三轮。
+  count_ok() {
+    local n=0 d
+    for d in "$UHOME/.local/share/nvim/lazy"/*/; do
+      if [[ -s "${d%/}/.git/HEAD" ]]; then n=$((n + 1)); fi
+    done
+    printf '%s' "$n"
+  }
+
+  # 以锁文件为准判断"装齐"：锁里 55 条就得有 55 个能用的克隆，光看目录数会漏掉半截的
+  EXPECT="$(grep -cE '^  "[^"]+": \{' "$SYS_CONF/lazy-lock.json" 2>/dev/null || true)"
+  case "${EXPECT:-}" in ''|*[!0-9]*) EXPECT="$MIN_PLUGINS" ;; esac
+  if (( EXPECT < MIN_PLUGINS )); then EXPECT="$MIN_PLUGINS"; fi
+  ok "锁文件要求 $EXPECT 个插件"
+
+  for round in 1 2 3; do
+    PLUGINS="$(count_ok)"
+    if (( PLUGINS >= EXPECT )); then break; fi
+    warn "第 $round 轮补装：完整插件 $PLUGINS/$EXPECT"
+    for d in "$UHOME/.local/share/nvim/lazy"/*/; do
+      [[ -d "$d" && ! -s "${d%/}/.git/HEAD" ]] || continue
+      rm -rf "${d%/}"; ok "清理未完成的插件目录：$(basename "$d")"
+    done
     timeout 1200 sudo -u "$PROBE_USER" env XDG_CONFIG_HOME="$ISOLATE" XDG_CONFIG_DIRS=/etc/xdg \
       GITHUB_MIRROR="$GITHUB_MIRROR" "${git_env[@]}" \
       "$NVIM_BIN" --headless "+Lazy! install" +qa 2>&1 | tail -3 || true
-    PLUGINS="$(find "$UHOME/.local/share/nvim/lazy" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | wc -l)" || true
-  fi
+    if (( round < 3 )); then sleep 20; fi
+  done
+  PLUGINS="$(count_ok)"
   PARSERS="$(find "$UHOME/.local/share/nvim/site/parser" -maxdepth 1 -name '*.so' 2>/dev/null | wc -l)" || true
 
   D="$(mktemp -d)"; chmod 755 "$D"
@@ -640,13 +663,13 @@ else
   cat > "$D/c.lua" <<LUA
 local p = require("lazy.core.config").plugins
 local n = 0; for _ in pairs(p) do n = n + 1 end
-local ok = p["LazyVim"] ~= nil and p["flash.nvim"] ~= nil and p["which-key.nvim"] ~= nil and n >= ${MIN_PLUGINS}
+local ok = p["LazyVim"] ~= nil and p["flash.nvim"] ~= nil and p["which-key.nvim"] ~= nil and n >= ${EXPECT}
 io.stdout:write((ok and "SMOKE PASS" or "SMOKE FAIL") .. " declared=" .. n .. "\n")
 io.stdout:flush(); vim.cmd("qa!")
 LUA
   chmod -R a+rX "$D"
   R="$(sudo -u "$PROBE_USER" env XDG_CONFIG_HOME="$ISOLATE" XDG_CONFIG_DIRS=/etc/xdg bash -lc "cd '$D' && timeout 120 ${NVIM_BIN} --headless a.lua -c 'luafile $D/c.lua' 2>&1" | grep -a SMOKE | head -1)"
-  [[ "${R:0:13}" == "SMOKE PASS" ]] && ok "$PROBE_USER: $R" || warn "$PROBE_USER: ${R:-无输出}"
+  [[ "${R:0:10}" == "SMOKE PASS" ]] && ok "$PROBE_USER: $R" || warn "$PROBE_USER: ${R:-无输出}"
   rm -rf "$D" "$ISOLATE"
 fi
 
@@ -663,17 +686,38 @@ for b in nvim tree-sitter lua-language-server marksman ruff stylua; do have "$b"
 for b in go gopls dlv; do have "$b" || warn "缺 $b：Go 补全/调试不可用（可重跑脚本或手动装）"; done
 [[ -x /usr/local/bin/nvim-classic ]] || bad "nvim-classic 未安装"
 if [[ -n "$PROBE_USER" ]]; then
-  (( PLUGINS >= MIN_PLUGINS )) || bad "$PROBE_USER 的插件库不完整（$PLUGINS 个，需 ≥$MIN_PLUGINS）"
+  (( PLUGINS >= EXPECT )) || bad "$PROBE_USER 的插件库不完整（$PLUGINS 个，需 ≥$EXPECT）"
+  # 冒烟：真实用户 + 隔离的个人配置目录加载系统配置，declared 数够才算过
+  [[ "${R:0:10}" == "SMOKE PASS" ]] || bad "$PROBE_USER 冒烟未通过：${R:-无输出}"
 fi
 
-# 硬门槛：按系统级 rtp 用 root 再加载一次（root 没有插件，只验证配置本身能解析）
-ROOT_ISOLATE="$(mktemp -d)"; chmod 755 "$ROOT_ISOLATE"
-if XDG_CONFIG_HOME="$ROOT_ISOLATE" XDG_CONFIG_DIRS=/etc/xdg HOME=/root NVIM_NO_AUTOINSTALL=1 "$NVIM_BIN" --headless -c "qa!" 2>&1 | grep -qiE "error|E[0-9]+:"; then
-  bad "系统级配置加载报错（见上）"
+# 硬门槛：不依赖插件，检查配置本身。不能用 root 直接启动来验证——root 没有插件，
+# lazy 找不到 lazyvim.plugins，必然报 "No specs found"，那测的是"没装插件"而非"配置写错"。
+LUA_N=0 LUA_BAD=0
+while IFS= read -r f; do
+  LUA_N=$((LUA_N + 1))
+  if ! "$NVIM_BIN" --headless -u NONE \
+      -c "lua local c,e=loadfile([[$f]]); if not c then io.stderr:write(tostring(e)..'\n'); vim.cmd('cq') end" \
+      -c "qa!" >/dev/null 2>&1; then
+    bad "Lua 语法错误：${f#"$SYS_CONF"/}"; LUA_BAD=$((LUA_BAD + 1))
+  fi
+done < <(find "$SYS_CONF" -type f -name '*.lua')
+if (( LUA_BAD == 0 )); then ok "$LUA_N 个 Lua 配置文件语法通过"; fi
+
+if "$NVIM_BIN" --headless -u NONE \
+    -c "lua local ok,e=pcall(function() local h=assert(io.open('$SYS_CONF/lazy-lock.json')); local d=vim.json.decode(h:read('*a')); assert(type(d)=='table' and next(d)) end); if not ok then io.stderr:write(tostring(e)..'\n'); vim.cmd('cq') end" \
+    -c "qa!" >/dev/null 2>&1; then
+  ok "lazy-lock.json 可解析"
 else
-  ok "系统级配置可正常加载"
+  bad "lazy-lock.json 不可解析"
 fi
-rm -rf "$ROOT_ISOLATE"
+
+# 移植性：配置里不该有写死的家目录
+if grep -rqE '/home/[A-Za-z0-9_]+|/Users/[A-Za-z0-9_]+' "$SYS_CONF/init.lua" "$SYS_CONF/lua" 2>/dev/null; then
+  warn "配置里有写死的家目录：$(grep -rlE '/home/[A-Za-z0-9_]+|/Users/[A-Za-z0-9_]+' "$SYS_CONF/init.lua" "$SYS_CONF/lua" 2>/dev/null | head -3 | tr '\n' ' ')"
+else
+  ok "配置无写死的家目录"
+fi
 
 (( FAIL == 0 )) || { bad "校验未通过（$FAIL 项），退出码 1"; exit 1; }
 

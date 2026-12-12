@@ -146,6 +146,10 @@ require("lazy").setup({
     colorscheme = { "tokyonight", "habamax" },
   },
 
+  -- 并发克隆数：lazy 在 Linux 上默认不限并发，55 个仓库同时 clone 会被加速镜像
+  -- 按 429 限流（实测一次挂掉 14 个，留下半截目录）。限到 3，可用 LAZY_CONCURRENCY 覆盖。
+  concurrency = tonumber(vim.env.LAZY_CONCURRENCY or "") or 3,
+
   git = {
     -- lazy 默认 2 分钟超时，会把大仓库的 clone 直接砍断（含 LazyVim 本身）。
     -- 放到 10 分钟，慢链路也能装完。
